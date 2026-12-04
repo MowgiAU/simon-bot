@@ -555,56 +555,55 @@ export class ProductionFeedbackPlugin implements IPlugin {
                     }
                 });
 
-                if (settings.modLogChannelId) {
-                    try {
-                        const modlogChannel = this.context.client.channels.cache.get(settings.modLogChannelId) as TextChannel | null;
-                        if (modlogChannel) {
-                            const embed = new EmbedBuilder()
-                                .setTitle('❌ Feedback Rejected (AI)')
-                                .setColor(0xED4245)
-                                .addFields(
-                                    { name: 'User', value: `<@${message.author.id}>`, inline: true },
-                                    { name: 'Score', value: `${result.score}/10`, inline: true },
-                                    { name: 'Thread', value: `<#${channel.id}>`, inline: true },
-                                    { name: 'Reason', value: result.reason || 'No reason provided' },
-                                    { name: 'Content', value: message.content.slice(0, 1000) },
-                                )
-                                .setTimestamp();
-                            await modlogChannel.send({ embeds: [embed] });
-                        }
-                    } catch (e) {
-                        this.logger.warn('Failed to post AI rejection to modlog channel', e);
-                    }
-                }
+                // Post it for staff with override buttons — the AI gets this wrong
+                // sometimes and there needs to be a way to award the points anyway.
+                await this.queueForReview(message, post.id, result, 'DENIED');
             } else if (result.state === 'UNSURE' && message.guildId) {
                 // Borderline: send it to staff instead of dropping it silently.
-                await this.queueForReview(message, post.id, result);
+                await this.queueForReview(message, post.id, result, 'UNSURE');
             }
         }
     }
 
+    /** Resolve a channel by id, falling back to a REST fetch when it isn't cached. */
+    private async resolveTextChannel(channelId: string): Promise<TextChannel | null> {
+        if (!this.context) return null;
+        const cached = this.context.client.channels.cache.get(channelId);
+        if (cached) return cached as TextChannel;
+        const fetched = await this.context.client.channels.fetch(channelId).catch(() => null);
+        return (fetched as TextChannel) || null;
+    }
+
     /**
-     * Post a borderline text reply to the review channel with approve/deny buttons.
-     * The original message stays in the thread — approval only awards the points.
+     * Post a text reply to the review channel with approve/deny buttons so staff can
+     * override the AI. The original message stays in the thread — approval only
+     * awards the points.
      */
     private async queueForReview(
         message: Message,
         postId: string,
-        result: { score: number; reason: string }
+        result: { score: number; reason: string },
+        state: 'DENIED' | 'UNSURE'
     ) {
         if (!this.context || !message.guildId) return;
 
         const settings = await this.getSettings(message.guildId);
         const reviewChannelId = settings?.reviewChannelId || settings?.modLogChannelId;
-        if (!reviewChannelId) return;
+        if (!reviewChannelId) {
+            this.logger.warn('Feedback needs review but no review/modlog channel is configured');
+            return;
+        }
 
-        const reviewChannel = this.context.client.channels.cache.get(reviewChannelId) as TextChannel | null;
-        if (!reviewChannel) return;
+        const reviewChannel = await this.resolveTextChannel(reviewChannelId);
+        if (!reviewChannel) {
+            this.logger.warn(`Feedback review channel ${reviewChannelId} could not be resolved`);
+            return;
+        }
 
         try {
             const embed = new EmbedBuilder()
-                .setTitle('❓ Feedback Needs Review (AI unsure)')
-                .setColor(0xFEE75C)
+                .setTitle(state === 'DENIED' ? '❌ Feedback Rejected (AI)' : '❓ Feedback Needs Review (AI unsure)')
+                .setColor(state === 'DENIED' ? 0xED4245 : 0xFEE75C)
                 .addFields(
                     { name: 'User', value: `<@${message.author.id}>`, inline: true },
                     { name: 'Score', value: `${result.score}/10`, inline: true },
@@ -730,7 +729,7 @@ export class ProductionFeedbackPlugin implements IPlugin {
         if (!this.context || !message.guild) return;
 
         const settings = await this.context.db.feedbackSettings.findUnique({ where: { guildId: message.guildId } });
-        const reviewChannelId = settings?.reviewChannelId;
+        const reviewChannelId = settings?.reviewChannelId || settings?.modLogChannelId;
         
         let storedUrl = '';
         let referenceUrl = '';
@@ -758,8 +757,10 @@ export class ProductionFeedbackPlugin implements IPlugin {
 
         // 2. Re-host to Review Channel (include both original track + new feedback file)
         if (reviewChannelId && attachment) {
-             const reviewChannel = message.guild.channels.cache.get(reviewChannelId) as TextChannel;
-             if (reviewChannel) {
+             const reviewChannel = await this.resolveTextChannel(reviewChannelId);
+             if (!reviewChannel) {
+                 this.logger.warn(`Feedback review channel ${reviewChannelId} could not be resolved`);
+             } else {
                  try {
                      const files: any[] = [];
                      if (originalAttachment) files.push({ attachment: originalAttachment.url, name: `ORIGINAL_${originalAttachment.name}` });
@@ -963,6 +964,19 @@ export class ProductionFeedbackPlugin implements IPlugin {
                             }
                         });
                     });
+                }
+
+                // Swap the X for a checkmark on the original reply, so the user sees
+                // the override instead of a stale rejection.
+                if (!post.hasAudio && post.threadId) {
+                    const thread = await this.context.client.channels.fetch(post.threadId).catch(() => null);
+                    if (thread?.isTextBased()) {
+                        const original = await (thread as ThreadChannel).messages.fetch(post.messageId).catch(() => null);
+                        if (original) {
+                            await original.reactions.cache.get('❌')?.remove().catch(() => {});
+                            await original.react('✅').catch(() => {});
+                        }
+                    }
                 }
 
                 // Update DB state
