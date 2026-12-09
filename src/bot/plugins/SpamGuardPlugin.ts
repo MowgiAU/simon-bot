@@ -62,6 +62,73 @@ function hammingDistance(a: string, b: string): number {
     return dist;
 }
 
+// ─── Text normalisation ──────────────────────────────────────────────────────
+// Spam that used to be caught by a literal blocklist comes back dressed up:
+// homoglyphs (Cyrillic/Greek lookalikes), zero-width joiners, fullwidth and
+// mathematical-bold unicode, and letters spaced out ("d i s c o r d . g g").
+// Folding all of that to a plain ASCII skeleton means one blocklist entry keeps
+// working instead of decaying as spammers rotate obfuscations.
+
+const CONFUSABLES: Record<string, string> = {
+    // Cyrillic
+    'а': 'a', 'в': 'b', 'с': 'c', 'е': 'e', 'н': 'h', 'к': 'k', 'м': 'm',
+    'о': 'o', 'р': 'p', 'т': 't', 'х': 'x', 'у': 'y', 'і': 'i', 'ј': 'j',
+    'ѕ': 's', 'ԁ': 'd', 'ց': 'g', 'ո': 'n', 'ս': 'u', 'ա': 'w',
+    'г': 'r', 'ԛ': 'q', 'ӏ': 'l', 'ѡ': 'w', 'ԝ': 'w', 'ѵ': 'v', 'ь': 'b', 'ғ': 'f',
+    // Latin-extended and IPA lookalikes
+    'ƒ': 'f', 'ɡ': 'g', 'ɑ': 'a', 'ı': 'i', 'ɩ': 'i', 'ʀ': 'r', 'ʏ': 'y', 'ᴇ': 'e',
+    'ⅼ': 'l', 'ⅰ': 'i', 'ʃ': 's', 'ʋ': 'v', 'ɴ': 'n', 'ʍ': 'w', 'ɐ': 'a', 'ɔ': 'o',
+    // Greek
+    'α': 'a', 'β': 'b', 'ε': 'e', 'ι': 'i', 'κ': 'k', 'ν': 'v', 'ο': 'o',
+    'ρ': 'p', 'τ': 't', 'υ': 'u', 'χ': 'x', 'γ': 'y', 'ζ': 'z', 'η': 'n',
+    // Common leetspeak / symbol swaps
+    '0': 'o', '1': 'i', '3': 'e', '4': 'a', '5': 's', '7': 't', '@': 'a', '$': 's',
+};
+
+function foldConfusables(input: string): string {
+    let out = '';
+    for (const ch of input) {
+        out += CONFUSABLES[ch] ?? ch;
+    }
+    return out;
+}
+
+/**
+ * Fold text to a comparison skeleton: unicode-normalised, accent- and
+ * zero-width-stripped, homoglyph-folded, lowercased, with every non-alphanumeric
+ * character removed so "d i s c o r d . g g" and "𝐝𝐢𝐬𝐜𝐨𝐫𝐝.𝐠𝐠" both become
+ * "discordgg".
+ */
+function normalizeText(input: string): string {
+    return foldConfusables(
+        input
+            .normalize('NFKD')
+            .replace(/[\u0300-\u036f]/g, '')              // combining accents
+            .replace(/[\u200b-\u200f\u2060\ufeff\u00ad]/g, '') // zero-width / soft hyphen
+            .toLowerCase(),
+    ).replace(/[^a-z0-9]/g, '');
+}
+
+/** Everything in a message worth scanning for blocked text, not just .content. */
+function messageHaystack(message: Message): string {
+    const parts: string[] = [message.content || ''];
+    for (const embed of message.embeds) {
+        if (embed.title) parts.push(embed.title);
+        if (embed.description) parts.push(embed.description);
+        if (embed.url) parts.push(embed.url);
+        if (embed.footer?.text) parts.push(embed.footer.text);
+        if (embed.author?.name) parts.push(embed.author.name);
+        for (const f of embed.fields || []) {
+            parts.push(f.name);
+            parts.push(f.value);
+        }
+    }
+    for (const att of message.attachments.values()) {
+        if (att.name) parts.push(att.name);
+    }
+    return parts.filter(Boolean).join('\n');
+}
+
 // Threshold: <= 10 bits different = same image (tolerates minor compression artifacts)
 const HASH_MATCH_THRESHOLD = 10;
 
@@ -73,7 +140,10 @@ const ALERT_THREAD_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
 
 interface UserActivity {
     attachmentTimes: number[];   // timestamps of attachment messages
-    channelIds: Map<string, number>; // channelId -> last timestamp
+    channelIds: Map<string, number>; // channelId -> last timestamp (attachment spread)
+    // Recent text posts, for detecting the same message pasted across channels —
+    // the dominant hijacked-account pattern, which carries no attachment at all.
+    textPosts: { channelId: string; messageId: string; key: string; at: number }[];
 }
 
 // ─── Plugin ──────────────────────────────────────────────────────────────────
@@ -93,7 +163,7 @@ export class SpamGuardPlugin implements IPlugin {
     ];
 
     readonly commands: string[] = [];
-    readonly events = ['messageCreate', 'interactionCreate'];
+    readonly events = ['messageCreate', 'messageUpdate', 'interactionCreate'];
     readonly dashboardSections = ['spam-guard'];
 
     readonly configSchema = z.object({
@@ -116,14 +186,19 @@ export class SpamGuardPlugin implements IPlugin {
 
     // Per-guild hash cache to avoid DB round-trip on every message
     private hashCache: Map<string, { hashes: string[]; loadedAt: number }> = new Map();
-    private readonly HASH_CACHE_TTL = 5 * 60 * 1000; // 5 minutes
+    private readonly HASH_CACHE_TTL = 60 * 1000; // 60s — API runs in a separate process, so TTL is the only way a new hash reaches the bot
 
     // Per-guild phrase blocklist cache
     private phraseCache: Map<string, {
-        phrases: { phrase: string; isRegex: boolean; caseSensitive: boolean; compiled?: RegExp }[];
+        phrases: { phrase: string; isRegex: boolean; caseSensitive: boolean; folded: string; compiled?: RegExp }[];
         loadedAt: number;
     }> = new Map();
-    private readonly PHRASE_CACHE_TTL = 5 * 60 * 1000; // 5 minutes
+    private readonly PHRASE_CACHE_TTL = 60 * 1000; // 60s — see HASH_CACHE_TTL
+
+    // Settings are read on every message in the guild; cache briefly to avoid a
+    // DB round-trip per message.
+    private settingsCache: Map<string, { settings: any; loadedAt: number }> = new Map();
+    private readonly SETTINGS_CACHE_TTL = 30 * 1000;
 
     async initialize(context: IPluginContext): Promise<void> {
         this.client = context.client;
@@ -159,7 +234,7 @@ export class SpamGuardPlugin implements IPlugin {
         if (this.cleanupInterval) clearInterval(this.cleanupInterval);
     }
 
-    async onMessageCreate(message: Message): Promise<void> {
+    async onMessageCreate(message: Message, isEdit = false): Promise<void> {
         if (!message.guild || message.author.bot) return;
 
         const guildId = message.guild.id;
@@ -180,13 +255,17 @@ export class SpamGuardPlugin implements IPlugin {
         // ── Layer 0: Blocked phrase / full-message check ──────────────────────
         // Runs on every message (not just attachment messages) so admins can
         // block raw text spam like "Server nuked by team X .gg/x".
-        if (message.content && message.content.trim().length > 0) {
-            const matched = await this.checkBlockedPhrases(message, member, settings);
+        const haystack = messageHaystack(message);
+        if (haystack.trim().length > 0) {
+            const matched = await this.checkBlockedPhrases(message, member, settings, haystack);
             if (matched) return;
         }
 
         // ── Layer 1: Behavioral tripwire ──────────────────────────────────────
-        if (message.attachments.size > 0) {
+        // Runs on every message, not just ones with attachments: the same text
+        // pasted across several channels is the usual hijacked-account pattern and
+        // carries no file. Skipped for edits so an edit can't inflate the counters.
+        if (!isEdit) {
             const triggered = await this.checkBehavior(message, member, settings, now);
             if (triggered) return; // already handled
         }
@@ -298,6 +377,16 @@ export class SpamGuardPlugin implements IPlugin {
                 notes.push('The matching image hash was removed from the blocklist.');
             }
 
+            // Undo any hashes this incident taught the blocklist, or the false positive
+            // would keep blocking the same legitimate image forever.
+            const unlearned = await this.db.spamImageHash.deleteMany({
+                where: { guildId: incident.guildId, description: { contains: `(incident ${incidentId})` } },
+            });
+            if (unlearned.count > 0) {
+                this.invalidateHashCache(incident.guildId);
+                notes.push(`${unlearned.count} auto-learned image hash(es) removed from the blocklist.`);
+            }
+
             await this.db.spamGuardIncident.update({
                 where: { id: incidentId },
                 data: { falsePositive: true, resolvedBy: interaction.user.id, resolvedAt: new Date() },
@@ -317,13 +406,16 @@ export class SpamGuardPlugin implements IPlugin {
         message: Message,
         member: GuildMember,
         settings: any,
+        haystack?: string,
     ): Promise<boolean> {
         const guildId = message.guild!.id;
         const phrases = await this.getPhraseCache(guildId);
         if (phrases.length === 0) return false;
 
-        const content = message.content;
+        const content = haystack ?? messageHaystack(message);
         const contentLower = content.toLowerCase();
+        // Obfuscation-resistant form, compared against the phrase folded the same way.
+        const contentFolded = normalizeText(content);
 
         for (const entry of phrases) {
             let hit = false;
@@ -334,7 +426,8 @@ export class SpamGuardPlugin implements IPlugin {
             } else if (entry.caseSensitive) {
                 hit = content.includes(entry.phrase);
             } else {
-                hit = contentLower.includes(entry.phrase.toLowerCase());
+                hit = contentLower.includes(entry.phrase.toLowerCase())
+                    || (entry.folded.length > 0 && contentFolded.includes(entry.folded));
             }
 
             if (hit) {
@@ -366,39 +459,74 @@ export class SpamGuardPlugin implements IPlugin {
         const guildActivity = this.activity.get(guildId)!;
 
         if (!guildActivity.has(userId)) {
-            guildActivity.set(userId, { attachmentTimes: [], channelIds: new Map() });
+            guildActivity.set(userId, { attachmentTimes: [], channelIds: new Map(), textPosts: [] });
         }
         const ua = guildActivity.get(userId)!;
+        if (!ua.textPosts) ua.textPosts = [];
 
         const attachWindowMs = settings.attachmentWindowSec * 1000;
         const channelWindowMs = settings.channelSpreadWindowSec * 1000;
+        const hasAttachment = message.attachments.size > 0;
 
         // Record this message
-        ua.attachmentTimes.push(now);
-        ua.channelIds.set(message.channelId, now);
+        if (hasAttachment) {
+            ua.attachmentTimes.push(now);
+            ua.channelIds.set(message.channelId, now);
+        }
+
+        // Record the text, folded, so the same payload counts as the same post even
+        // when the spammer shuffles obfuscations between channels.
+        const textKey = normalizeText(messageHaystack(message));
+        if (textKey.length >= 12) {
+            ua.textPosts.push({ channelId: message.channelId, messageId: message.id, key: textKey, at: now });
+        }
 
         // Prune old entries
         ua.attachmentTimes = ua.attachmentTimes.filter(t => now - t < attachWindowMs);
         for (const [cId, ts] of ua.channelIds) {
             if (now - ts > channelWindowMs) ua.channelIds.delete(cId);
         }
+        ua.textPosts = ua.textPosts.filter(t => now - t.at < channelWindowMs);
 
         const attachCount = ua.attachmentTimes.length;
         const channelCount = ua.channelIds.size;
 
+        // How many distinct channels got this exact (folded) message in the window.
+        const duplicateChannels = textKey.length >= 12
+            ? new Set(ua.textPosts.filter(t => t.key === textKey).map(t => t.channelId)).size
+            : 0;
+
         let triggerType: string | null = null;
-        if (attachCount >= settings.attachmentLimit) {
+        if (hasAttachment && attachCount >= settings.attachmentLimit) {
             triggerType = 'attachment_flood';
         } else if (channelCount >= settings.channelSpreadLimit) {
             triggerType = 'channel_spread';
+        } else if (duplicateChannels >= settings.channelSpreadLimit) {
+            // Same text in N channels — requiring the text to actually match keeps a
+            // member who simply chats in several channels from tripping this.
+            triggerType = 'duplicate_crosspost';
         }
 
         if (!triggerType) return false;
 
+        // Every copy of this payload seen in the window, so the ones already sitting in
+        // other channels get deleted too — not just the message that tripped the wire.
+        const siblings = triggerType === 'duplicate_crosspost'
+            ? ua.textPosts.filter(t => t.key === textKey)
+            : [];
+
         // Reset tracker so we don't double-trigger
         guildActivity.delete(userId);
 
-        await this.handleViolation(message, member, settings, triggerType, [message.id]);
+        await this.handleViolation(
+            message,
+            member,
+            settings,
+            triggerType,
+            Array.from(new Set([message.id, ...siblings.map(t => t.messageId)])),
+            undefined,
+            siblings.filter(t => t.messageId !== message.id),
+        );
         return true;
     }
 
@@ -455,6 +583,7 @@ export class SpamGuardPlugin implements IPlugin {
         triggerType: string,
         messageIds: string[],
         matchedHash?: string,
+        siblings: { channelId: string; messageId: string }[] = [],
     ): Promise<void> {
         const guild = message.guild!;
         const guildId = guild.id;
@@ -462,6 +591,7 @@ export class SpamGuardPlugin implements IPlugin {
         const triggerLabels: Record<string, string> = {
             attachment_flood: 'Attachment flood',
             channel_spread: 'Multi-channel spam',
+            duplicate_crosspost: 'Same message across channels',
             known_hash: 'Known spam image',
             blocked_phrase: 'Blocked phrase / message',
         };
@@ -478,6 +608,9 @@ export class SpamGuardPlugin implements IPlugin {
         // Durable copies for the audit log — the Discord alert message above can itself be
         // deleted/archived, but R2 URLs keep working independently of any Discord message.
         const imageUrls: string[] = [];
+        // Buffers of the flagged images, kept so a behavioural catch can add their
+        // perceptual hashes to the blocklist (see auto-learn below).
+        const learnable: { buf: Buffer; url: string | null }[] = [];
         for (const [i, att] of imageAttachments.slice(0, 3).entries()) {
             try {
                 const res = await axios.get(att.url, { responseType: 'arraybuffer', timeout: 5000, maxContentLength: 8 * 1024 * 1024 });
@@ -485,12 +618,15 @@ export class SpamGuardPlugin implements IPlugin {
                 const ext = att.name?.split('.').pop()?.toLowerCase().replace(/[^a-z0-9]/g, '') || 'png';
                 const fileName = `spam-preview-${i}.${ext}`;
                 previewFiles.push({ name: fileName, attachment: buf });
+                learnable.push({ buf, url: null });
 
                 if (R2Storage.isConfigured()) {
                     try {
                         const key = R2Storage.buildKey('spam-guard', `${guildId}-${message.id}`, fileName);
                         const url = await R2Storage.uploadBuffer(key, buf, att.contentType || 'image/png');
                         imageUrls.push(url);
+                        const slot = learnable[learnable.length - 1];
+                        if (slot) slot.url = url;
                     } catch (err) {
                         this.logger.error('[SpamGuard] Failed to archive image to R2', err);
                     }
@@ -502,6 +638,17 @@ export class SpamGuardPlugin implements IPlugin {
         try {
             if (message.deletable) await message.delete();
         } catch { /* ignore */ }
+
+        // And the copies already posted in other channels.
+        for (const sib of siblings) {
+            try {
+                const ch = await this.client.channels.fetch(sib.channelId).catch(() => null);
+                if (ch?.isTextBased()) {
+                    const old = await (ch as TextChannel).messages.fetch(sib.messageId).catch(() => null);
+                    if (old?.deletable) await old.delete();
+                }
+            } catch { /* ignore */ }
+        }
 
         // Take configured action
         if (settings.action !== 'delete_only') {
@@ -551,6 +698,37 @@ export class SpamGuardPlugin implements IPlugin {
             incidentId = incident.id;
         } catch (err) {
             this.logger.error('[SpamGuard] Failed to log incident', err);
+        }
+
+        // Auto-learn: a behavioural catch means these images were being flooded or
+        // crossposted, so hash them into the blocklist. Without this the blocklist only
+        // ever grows by hand and detection decays as spammers rotate artwork. The
+        // description carries the incident id so "Not Spam" can undo the learning too.
+        const BEHAVIOURAL = ['attachment_flood', 'channel_spread', 'duplicate_crosspost'];
+        if (BEHAVIOURAL.includes(triggerType) && learnable.length > 0) {
+            let learned = 0;
+            for (const item of learnable) {
+                try {
+                    const hash = await computeDHash(item.buf);
+                    await this.db.spamImageHash.upsert({
+                        where: { guildId_hash: { guildId, hash } },
+                        update: {},
+                        create: {
+                            guildId,
+                            hash,
+                            description: `Auto-learned from ${triggerLabels[triggerType]} by ${member.user.tag}${incidentId ? ` (incident ${incidentId})` : ''}`,
+                            imageUrl: item.url,
+                        },
+                    });
+                    learned++;
+                } catch (err) {
+                    this.logger.error('[SpamGuard] Failed to auto-learn image hash', err);
+                }
+            }
+            if (learned > 0) {
+                this.invalidateHashCache(guildId);
+                this.logger.info(`[SpamGuard] Auto-learned ${learned} image hash(es) from ${triggerType}`);
+            }
         }
 
         // Also record to the shared audit log (dashboard → Logs) so spam triggers show up
@@ -673,6 +851,10 @@ export class SpamGuardPlugin implements IPlugin {
     // ─── Helpers ──────────────────────────────────────────────────────────────
 
     private async getSettings(guildId: string): Promise<any> {
+        const cached = this.settingsCache.get(guildId);
+        if (cached && Date.now() - cached.loadedAt < this.SETTINGS_CACHE_TTL) {
+            return cached.settings;
+        }
         try {
             let settings = await this.db.spamGuardSettings.findUnique({ where: { guildId } });
             if (!settings) {
@@ -685,10 +867,16 @@ export class SpamGuardPlugin implements IPlugin {
                     data: { guildId },
                 });
             }
+            this.settingsCache.set(guildId, { settings, loadedAt: Date.now() });
             return settings;
         } catch {
             return null;
         }
+    }
+
+    /** Called by the API when settings change, to flush the cache. */
+    invalidateSettingsCache(guildId: string): void {
+        this.settingsCache.delete(guildId);
     }
 
     private async getHashCache(guildId: string): Promise<string[]> {
@@ -716,7 +904,7 @@ export class SpamGuardPlugin implements IPlugin {
     }
 
     private async getPhraseCache(guildId: string): Promise<
-        { phrase: string; isRegex: boolean; caseSensitive: boolean; compiled?: RegExp }[]
+        { phrase: string; isRegex: boolean; caseSensitive: boolean; folded: string; compiled?: RegExp }[]
     > {
         const cached = this.phraseCache.get(guildId);
         if (cached && Date.now() - cached.loadedAt < this.PHRASE_CACHE_TTL) {
@@ -737,7 +925,13 @@ export class SpamGuardPlugin implements IPlugin {
                         compiled = undefined;
                     }
                 }
-                return { phrase: r.phrase, isRegex: r.isRegex, caseSensitive: r.caseSensitive, compiled };
+                return {
+                    phrase: r.phrase,
+                    isRegex: r.isRegex,
+                    caseSensitive: r.caseSensitive,
+                    folded: r.isRegex ? '' : normalizeText(r.phrase),
+                    compiled,
+                };
             });
             this.phraseCache.set(guildId, { phrases, loadedAt: Date.now() });
             return phrases;
