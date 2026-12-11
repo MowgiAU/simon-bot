@@ -243,8 +243,14 @@ export class SpamGuardPlugin implements IPlugin {
         const settings = await this.getSettings(guildId);
         if (!settings?.enabled) return;
 
-        // Check exempt roles
-        const member = message.member;
+        // Check exempt roles.
+        // message.member is only populated from a gateway MESSAGE_CREATE/MESSAGE_UPDATE
+        // payload. A messageUpdate on a message the bot hasn't cached arrives as a
+        // partial that gets re-fetched over REST, and REST message objects carry no
+        // member — so this used to return here and every edit of an older post went
+        // unchecked, which is a free bypass: post something harmless, edit in the spam.
+        const member = message.member
+            ?? await message.guild.members.fetch(message.author.id).catch(() => null);
         if (!member) return;
         if (settings.exemptRoles.some((r: string) => member.roles.cache.has(r))) return;
         // Always exempt admins

@@ -111,7 +111,11 @@ export class ChannelRulesPlugin implements IPlugin {
         // But maybe we want a global "Mod" bypass? 
         // For now, let's implement per-rule logic as requested.
         
-        const member = message.member;
+        // message.member is only set from a gateway payload; a messageUpdate on an
+        // uncached message is re-fetched over REST and carries no member, which used to
+        // skip every rule check on edited posts.
+        const member = message.member
+            ?? (message.guild ? await message.guild.members.fetch(message.author.id).catch(() => null) : null);
         if (!member) return;
 
         // Iterate Rules
