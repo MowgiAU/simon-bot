@@ -64,6 +64,7 @@ interface SpamBlockedPhrase {
 const TRIGGER_LABELS: Record<string, string> = {
     attachment_flood: 'Attachment Flood',
     channel_spread: 'Multi-channel Spread',
+    duplicate_crosspost: 'Same Message Across Channels',
     known_hash: 'Known Spam Image',
     blocked_phrase: 'Blocked Phrase',
 };
@@ -104,6 +105,10 @@ export const SpamGuardPage: React.FC = () => {
     const [hashUrl, setHashUrl] = useState('');
     const [computedImageUrl, setComputedImageUrl] = useState(''); // survives hashUrl being cleared below
     const [computing, setComputing] = useState(false);
+    // Entries whose reference image no longer loads (expired source URL). Hiding the
+    // <img> on error left a blank gap, which read as "no image saved" — these need to
+    // be visibly distinct from entries that never had one.
+    const [brokenPreviews, setBrokenPreviews] = useState<Set<string>>(new Set());
 
     const computeHashFromUrl = async () => {
         if (!guildId || !hashUrl.trim()) return;
@@ -118,7 +123,9 @@ export const SpamGuardPage: React.FC = () => {
             const data = await res.json();
             if (data.error) throw new Error(data.error);
             setNewHash(data.hash);
-            setComputedImageUrl(hashUrl.trim());
+            // Prefer the durable copy the API archived; the source link (a Discord CDN
+            // URL, usually) expires and would leave a dead preview behind.
+            setComputedImageUrl(data.imageUrl || hashUrl.trim());
             setHashUrl('');
             showMsg('success', `Hash computed: ${data.hash}`);
         } catch (e: any) {
@@ -302,10 +309,14 @@ export const SpamGuardPage: React.FC = () => {
                 borderLeft: `4px solid ${colors.primary}`,
             }}>
                 <p style={{ margin: 0, color: colors.textPrimary, fontSize: '14px', lineHeight: 1.6 }}>
-                    SpamGuard uses two layers of detection. <strong>Layer 1 — Behavioral:</strong> automatically
-                    acts when a member sends too many attachments in a short window, or spreads them across multiple
-                    channels rapidly. <strong>Layer 2 — Image Hash:</strong> computes a perceptual fingerprint of
-                    each image and blocks known spam images even when re-uploaded to a new URL.
+                    SpamGuard uses three layers of detection. <strong>Layer 1 — Behavioral:</strong> automatically
+                    acts when a member sends too many attachments in a short window, spreads them across multiple
+                    channels rapidly, or pastes the same message into several channels at once.
+                    <strong> Layer 2 — Image Hash:</strong> computes a perceptual fingerprint of each image and blocks
+                    known spam images even when re-uploaded to a new URL; behavioral catches add their images to the
+                    blocklist automatically. <strong>Layer 3 — Phrase Blocklist:</strong> matches blocked text through
+                    homoglyphs, zero-width characters and spaced-out letters, across message text, embeds and
+                    filenames. All three also run on edited messages.
                 </p>
             </div>
 
@@ -423,7 +434,8 @@ export const SpamGuardPage: React.FC = () => {
                         </div>
                         <p style={{ margin: '0 0 16px', color: colors.textSecondary, fontSize: '13px' }}>
                             Triggers when a user posts attachments in <strong>{settings.channelSpreadLimit} or more channels</strong> within{' '}
-                            <strong>{settings.channelSpreadWindowSec} seconds</strong>.
+                            <strong>{settings.channelSpreadWindowSec} seconds</strong> — or pastes the same message into
+                            that many channels in the same window, which catches link spam that carries no attachment.
                         </p>
                         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px' }}>
                             <label style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
@@ -888,19 +900,24 @@ export const SpamGuardPage: React.FC = () => {
                                         flexWrap: 'wrap',
                                     }}
                                 >
-                                    {h.imageUrl ? (
+                                    {h.imageUrl && !brokenPreviews.has(h.id) ? (
                                         <a href={h.imageUrl} target="_blank" rel="noopener noreferrer" title="Open full image">
                                             <img
                                                 src={h.imageUrl}
                                                 alt=""
                                                 referrerPolicy="no-referrer"
                                                 style={{ width: 40, height: 40, borderRadius: borderRadius.sm, objectFit: 'cover', flexShrink: 0, border: `1px solid ${colors.border}` }}
-                                                onError={e => { (e.currentTarget as HTMLImageElement).style.display = 'none'; }}
+                                                onError={() => setBrokenPreviews(prev => new Set(prev).add(h.id))}
                                             />
                                         </a>
                                     ) : (
-                                        <div title="No reference image saved for this entry" style={{ width: 40, height: 40, borderRadius: borderRadius.sm, flexShrink: 0, border: `1px dashed ${colors.border}`, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                                            <ImageOff size={16} color={colors.textTertiary} />
+                                        <div
+                                            title={h.imageUrl
+                                                ? 'Reference image is no longer available — the original link expired. The hash still works; re-add the entry from a live copy to restore the preview.'
+                                                : 'No reference image saved for this entry'}
+                                            style={{ width: 40, height: 40, borderRadius: borderRadius.sm, flexShrink: 0, border: `1px dashed ${h.imageUrl ? colors.warning : colors.border}`, display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+                                        >
+                                            <ImageOff size={16} color={h.imageUrl ? colors.warning : colors.textTertiary} />
                                         </div>
                                     )}
                                     <div style={{ flex: 1, minWidth: 0 }}>
@@ -1053,6 +1070,7 @@ export const SpamGuardPage: React.FC = () => {
 function triggerColor(type: string): string {
     if (type === 'known_hash') return colors.error;
     if (type === 'attachment_flood') return colors.warning;
+    if (type === 'duplicate_crosspost') return colors.warning;
     return colors.accent;
 }
 

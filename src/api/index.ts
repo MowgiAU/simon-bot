@@ -25415,7 +25415,21 @@ app.post('/api/spam-guard/compute-hash/:guildId', async (req, res) => {
             hex += parseInt(bits.slice(i, i + 4), 2).toString(16);
         }
 
-        res.json({ hash: hex });
+        // Archive a durable copy. Discord CDN links are signed and expire within about
+        // a day, so storing the source URL means every reference image in the blocklist
+        // goes dead and mods can no longer see what a hash actually represents.
+        let archivedUrl: string | null = null;
+        if (R2Storage.isConfigured()) {
+            try {
+                const ext = (parsedUrl.pathname.split('.').pop() || 'png').toLowerCase().replace(/[^a-z0-9]/g, '') || 'png';
+                const key = R2Storage.buildKey('spam-guard', `${guildId}-ref`, `${hex}.${ext}`);
+                archivedUrl = await R2Storage.uploadBuffer(key, buf, response.headers['content-type'] || 'image/png');
+            } catch (err) {
+                logger.error('Failed to archive spam reference image to R2', err);
+            }
+        }
+
+        res.json({ hash: hex, imageUrl: archivedUrl });
     } catch (e: any) {
         logger.error('Failed to compute image hash', e);
         res.status(500).json({ error: 'Failed to compute hash: ' + (e.message ?? 'unknown error') });
@@ -25453,6 +25467,22 @@ app.post('/api/spam-guard/hashes/:guildId', async (req, res) => {
                 const parsed = new URL(imageUrl);
                 if (['http:', 'https:'].includes(parsed.protocol)) safeImageUrl = imageUrl;
             } catch { /* ignore invalid URL, just don't store it */ }
+        }
+
+        // If the reference is a URL we don't control (a Discord CDN link, say), take our
+        // own copy — otherwise the preview rots as soon as the source link expires.
+        const cdnBase = (process.env.CDN_URL || '').replace(/\/$/, '');
+        const alreadyOurs = !!cdnBase && safeImageUrl?.startsWith(cdnBase);
+        if (safeImageUrl && !alreadyOurs && R2Storage.isConfigured()) {
+            try {
+                const axios = (await import('axios')).default;
+                const srcRes = await axios.get(safeImageUrl, { responseType: 'arraybuffer', timeout: 8000, maxContentLength: 8 * 1024 * 1024 });
+                const ext = (new URL(safeImageUrl).pathname.split('.').pop() || 'png').toLowerCase().replace(/[^a-z0-9]/g, '') || 'png';
+                const key = R2Storage.buildKey('spam-guard', `${guildId}-ref`, `${hash}.${ext}`);
+                safeImageUrl = await R2Storage.uploadBuffer(key, Buffer.from(srcRes.data), srcRes.headers['content-type'] || 'image/png');
+            } catch (err) {
+                logger.error('Failed to archive spam reference image to R2', err);
+            }
         }
 
         await db.guild.upsert({ where: { id: guildId }, update: {}, create: { id: guildId, name: 'Unknown' } });
