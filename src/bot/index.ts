@@ -533,29 +533,25 @@ export class SimonBot {
     this.client.on('messageUpdate', async (oldMessage, newMessage) => {
       if (newMessage.author?.bot) return;
       if (!newMessage.guildId) return;
-      // Discord sends MESSAGE_UPDATE for plenty of reasons that aren't the author editing
-      // their text — link/embed unfurl, and (notably) the CDN finishing attachment/waveform
-      // processing right after a file upload. editedTimestamp is only ever set by a genuine
-      // content edit, unlike comparing .content: oldMessage often arrives as a partial stub
-      // with content === undefined, so `oldMessage.content === newMessage.content` was always
-      // false for those non-edit updates and let every one of them through as if it were a
-      // brand-new message — repeatedly re-triggering rules (e.g. an audio-attachment auto
-      // -responder with no cooldown) against a post that was never actually edited.
-      if (!newMessage.editedTimestamp) return;
+      // A later metadata update can retain the timestamp of the last author edit.
+      if (!newMessage.editedTimestamp || newMessage.editedTimestamp === oldMessage.editedTimestamp) return;
 
       // Fetch full message if partial
       const message = newMessage.partial ? await newMessage.fetch().catch(() => null) : newMessage;
-      if (!message || !message.content) return;
+      if (!message || message.author.bot) return;
 
       const plugins = this.pluginManager.getEnabled();
       for (const plugin of plugins) {
         if (!plugin.events.includes('messageUpdate')) continue;
+        if (!plugin.onMessageUpdate && !message.content) continue;
         const isEnabled = await this.isPluginEnabled(message.guildId!, plugin.id);
         if (!isEnabled) continue;
 
         const p = plugin as any;
         try {
-          if (typeof p.onMessageCreate === 'function') {
+          if (plugin.onMessageUpdate) {
+            await plugin.onMessageUpdate(oldMessage, message);
+          } else if (typeof p.onMessageCreate === 'function') {
             await p.onMessageCreate(message, true);
           } else if (typeof p.onMessage === 'function') {
             await p.onMessage(message, true);

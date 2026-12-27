@@ -1,4 +1,5 @@
 import { Client, Collection, PermissionResolvable } from 'discord.js';
+import type { Message, PartialMessage } from 'discord.js';
 import { z } from 'zod';
 
 /**
@@ -25,6 +26,9 @@ export interface IPlugin {
    * Discord events this plugin listens to
    */
   events: string[];
+
+  /** Handle an edited message, including edits with attachments and no text. */
+  onMessageUpdate?(previous: Message | PartialMessage, message: Message): Promise<void>;
   
   /**
    * Dashboard sections this plugin provides

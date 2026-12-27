@@ -54,10 +54,25 @@ const plugin = new SpamGuardPlugin();
 });
 
 let seq = 0;
-function makeMessage(o: { content?: string; channelId?: string; attachments?: number; member?: boolean; admin?: boolean; roles?: string[]; embeds?: any[] }) {
+function makeMessage(o: {
+    id?: string;
+    content?: string;
+    channelId?: string;
+    attachments?: number;
+    attachmentName?: string;
+    attachmentPrefix?: string;
+    member?: boolean;
+    admin?: boolean;
+    roles?: string[];
+    embeds?: any[];
+}) {
+    const id = o.id ?? 'm' + (++seq);
     const atts = new Map<string, any>();
     for (let i = 0; i < (o.attachments || 0); i++) {
-        atts.set('a' + i, { url: 'https://example.invalid/none.png', name: 'x.png', contentType: 'image/png' });
+        atts.set(`${o.attachmentPrefix ?? id}-${i}`, {
+            name: o.attachmentName ?? 'file.bin',
+            contentType: 'application/octet-stream',
+        });
     }
     const roleCache = new Map<string, any>();
     for (const r of o.roles || []) roleCache.set(r, { id: r });
@@ -70,7 +85,6 @@ function makeMessage(o: { content?: string; channelId?: string; attachments?: nu
         timeout: async () => { actions.push('timeout'); },
         kick: async () => { actions.push('kick'); },
     };
-    const id = 'm' + (++seq);
     return {
         id,
         content: o.content ?? '',
@@ -142,16 +156,56 @@ const triggers = () => incidents.map(i => i.triggerType).join(',') || 'nothing f
     await plugin.onMessageCreate(makeMessage({ content: 'hey', embeds: [{ title: 'Nitro', description: 'go to discord.gg/x', fields: [] }] }));
     check('phrase hidden inside an embed', incidents.some(i => i.triggerType === 'blocked_phrase'), triggers());
 
-    console.log('\nCovers the edit bypass:');
+    console.log('\nChecks edited messages:');
 
     reset();
     phrases = [{ phrase: 'discord.gg', isRegex: false, caseSensitive: false }];
-    await plugin.onMessageCreate(makeMessage({ content: 'join discord.gg/x', member: false }), true);
+    const uncached = makeMessage({ member: false });
+    await plugin.onMessageUpdate(
+        { ...uncached, partial: true },
+        { ...uncached, content: 'discord.gg is a blocked test phrase' },
+    );
     check('edit of an uncached post (member not resolved by gateway)', incidents.some(i => i.triggerType === 'blocked_phrase'), triggers());
 
     reset();
-    for (const c of ['c1', 'c2', 'c3']) await plugin.onMessageCreate(makeMessage({ content: SPAM, channelId: c }), true);
-    check('edits do not inflate the crosspost counter', incidents.length === 0, triggers());
+    const originals = ['first draft about guitars', 'second draft about drums', 'third draft about bass']
+        .map((content, i) => makeMessage({ content, channelId: `c${i + 1}` }));
+    for (const post of originals) await plugin.onMessageCreate(post);
+    for (const post of originals) await plugin.onMessageUpdate(post, { ...post, content: SPAM });
+    check('edited text is scanned for duplicate crossposts', incidents[0]?.triggerType === 'duplicate_crosspost', triggers());
+    check('all edited copies are queued for removal', originals.every(post => incidents[0]?.messageIds.includes(post.id)));
+
+    reset();
+    const firstCopy = makeMessage({ content: SPAM, channelId: 'c1' });
+    await plugin.onMessageCreate(firstCopy);
+    await plugin.onMessageCreate(makeMessage({ content: SPAM, channelId: 'c2' }));
+    await plugin.onMessageUpdate(firstCopy, { ...firstCopy, content: 'a different message about guitar pedals' });
+    await plugin.onMessageCreate(makeMessage({ content: SPAM, channelId: 'c3' }));
+    check('only the latest text for a message counts toward crossposts', incidents.length === 0, triggers());
+
+    reset();
+    for (const channelId of ['c1', 'c2', 'c3']) {
+        const original = makeMessage({ channelId, content: 'draft' });
+        await plugin.onMessageCreate(original);
+        await plugin.onMessageUpdate(original, makeMessage({ id: original.id, channelId, attachments: 1 }));
+    }
+    check('attachment-only edits are scanned for channel spread', incidents[0]?.triggerType === 'channel_spread', triggers());
+
+    reset();
+    let revised = makeMessage({ content: 'attachment caption', attachments: 1 });
+    await plugin.onMessageCreate(revised);
+    for (let i = 0; i < settings.attachmentLimit; i++) {
+        const next = makeMessage({ id: revised.id, content: `caption revision ${i}`, attachments: 1, attachmentPrefix: `revision-${i}` });
+        await plugin.onMessageUpdate(revised, next);
+        revised = next;
+    }
+    check('repeated edits to one message count once toward attachment limits', incidents.length === 0, triggers());
+
+    reset();
+    phrases = [{ phrase: 'blocked-fixture', isRegex: false, caseSensitive: false }];
+    const withoutFile = makeMessage({ content: 'draft' });
+    await plugin.onMessageUpdate(withoutFile, makeMessage({ id: withoutFile.id, attachments: 1, attachmentName: 'blocked-fixture.bin' }));
+    check('an attachment-only edit is checked against the phrase blocklist', incidents[0]?.triggerType === 'blocked_phrase', triggers());
 
     console.log('\nLeaves legitimate members alone:');
 

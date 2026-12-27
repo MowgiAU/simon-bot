@@ -1,6 +1,7 @@
 import {
     Client,
     Message,
+    PartialMessage,
     GuildMember,
     TextChannel,
     EmbedBuilder,
@@ -138,13 +139,15 @@ const ALERT_THREAD_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
 
 // ─── In-memory rate tracking ─────────────────────────────────────────────────
 
-interface UserActivity {
-    attachmentTimes: number[];   // timestamps of attachment messages
-    channelIds: Map<string, number>; // channelId -> last timestamp (attachment spread)
-    // Recent text posts, for detecting the same message pasted across channels —
-    // the dominant hijacked-account pattern, which carries no attachment at all.
-    textPosts: { channelId: string; messageId: string; key: string; at: number }[];
+interface RecentMessage {
+    channelId: string;
+    textKey: string;
+    textAt: number;
+    attachmentIds: string[];
+    attachmentAt: number | undefined;
 }
+
+type UserActivity = Map<string, RecentMessage>;
 
 // ─── Plugin ──────────────────────────────────────────────────────────────────
 
@@ -211,14 +214,11 @@ export class SpamGuardPlugin implements IPlugin {
         this.cleanupInterval = setInterval(() => {
             const cutoff = Date.now() - 60 * 60 * 1000;
             for (const [guildId, users] of this.activity) {
-                for (const [userId, activity] of users) {
-                    activity.attachmentTimes = activity.attachmentTimes.filter(t => t > cutoff);
-                    for (const [cId, ts] of activity.channelIds) {
-                        if (ts < cutoff) activity.channelIds.delete(cId);
+                for (const [userId, posts] of users) {
+                    for (const [messageId, post] of posts) {
+                        if (post.textAt < cutoff && (post.attachmentAt ?? 0) < cutoff) posts.delete(messageId);
                     }
-                    if (activity.attachmentTimes.length === 0 && activity.channelIds.size === 0) {
-                        users.delete(userId);
-                    }
+                    if (posts.size === 0) users.delete(userId);
                 }
                 if (users.size === 0) this.activity.delete(guildId);
             }
@@ -234,7 +234,15 @@ export class SpamGuardPlugin implements IPlugin {
         if (this.cleanupInterval) clearInterval(this.cleanupInterval);
     }
 
-    async onMessageCreate(message: Message, isEdit = false): Promise<void> {
+    onMessageCreate(message: Message): Promise<void> {
+        return this.scanMessage(message);
+    }
+
+    onMessageUpdate(previous: Message | PartialMessage, message: Message): Promise<void> {
+        return this.scanMessage(message, previous);
+    }
+
+    private async scanMessage(message: Message, previous?: Message | PartialMessage): Promise<void> {
         if (!message.guild || message.author.bot) return;
 
         const guildId = message.guild.id;
@@ -243,20 +251,13 @@ export class SpamGuardPlugin implements IPlugin {
         const settings = await this.getSettings(guildId);
         if (!settings?.enabled) return;
 
-        // Check exempt roles.
-        // message.member is only populated from a gateway MESSAGE_CREATE/MESSAGE_UPDATE
-        // payload. A messageUpdate on a message the bot hasn't cached arrives as a
-        // partial that gets re-fetched over REST, and REST message objects carry no
-        // member — so this used to return here and every edit of an older post went
-        // unchecked, which is a free bypass: post something harmless, edit in the spam.
+        // REST-fetched edits may need a separate member lookup for exemptions.
         const member = message.member
             ?? await message.guild.members.fetch(message.author.id).catch(() => null);
         if (!member) return;
         if (settings.exemptRoles.some((r: string) => member.roles.cache.has(r))) return;
         // Always exempt admins
         if (member.permissions.has(PermissionFlagsBits.Administrator)) return;
-
-        const now = Date.now();
 
         // ── Layer 0: Blocked phrase / full-message check ──────────────────────
         // Runs on every message (not just attachment messages) so admins can
@@ -268,13 +269,7 @@ export class SpamGuardPlugin implements IPlugin {
         }
 
         // ── Layer 1: Behavioral tripwire ──────────────────────────────────────
-        // Runs on every message, not just ones with attachments: the same text
-        // pasted across several channels is the usual hijacked-account pattern and
-        // carries no file. Skipped for edits so an edit can't inflate the counters.
-        if (!isEdit) {
-            const triggered = await this.checkBehavior(message, member, settings, now);
-            if (triggered) return; // already handled
-        }
+        if (await this.checkBehavior(message, member, settings, haystack, previous)) return;
 
         // ── Layer 2: Perceptual hash check ────────────────────────────────────
         if (message.attachments.size > 0) {
@@ -437,6 +432,7 @@ export class SpamGuardPlugin implements IPlugin {
             }
 
             if (hit) {
+                this.activity.get(guildId)?.get(member.id)?.delete(message.id);
                 // Increment hit count in background
                 this.db.spamBlockedPhrase.updateMany({
                     where: { guildId, phrase: entry.phrase },
@@ -456,58 +452,64 @@ export class SpamGuardPlugin implements IPlugin {
         message: Message,
         member: GuildMember,
         settings: any,
-        now: number,
+        haystack: string,
+        previous?: Message | PartialMessage,
     ): Promise<boolean> {
+        const now = Date.now();
         const guildId = message.guild!.id;
         const userId = member.id;
 
         if (!this.activity.has(guildId)) this.activity.set(guildId, new Map());
         const guildActivity = this.activity.get(guildId)!;
-
-        if (!guildActivity.has(userId)) {
-            guildActivity.set(userId, { attachmentTimes: [], channelIds: new Map(), textPosts: [] });
-        }
-        const ua = guildActivity.get(userId)!;
-        if (!ua.textPosts) ua.textPosts = [];
+        if (!guildActivity.has(userId)) guildActivity.set(userId, new Map());
+        const posts = guildActivity.get(userId)!;
+        const tracked = posts.get(message.id);
 
         const attachWindowMs = settings.attachmentWindowSec * 1000;
         const channelWindowMs = settings.channelSpreadWindowSec * 1000;
-        const hasAttachment = message.attachments.size > 0;
 
-        // Record this message
-        if (hasAttachment) {
-            ua.attachmentTimes.push(now);
-            ua.channelIds.set(message.channelId, now);
+        // Track each message ID once. Caption edits keep existing attachment timestamps.
+        const textKey = normalizeText(haystack);
+        const previousTextKey = tracked?.textKey
+            ?? (previous && !previous.partial ? normalizeText(messageHaystack(previous)) : undefined);
+        const textChanged = textKey !== previousTextKey;
+        const attachmentIds = [...message.attachments.keys()];
+        const previousAttachments = tracked ? new Set(tracked.attachmentIds) : previous?.attachments;
+        const attachmentAdded = attachmentIds.some(id => !previousAttachments?.has(id));
+        let attachmentAt = tracked?.attachmentAt;
+        if (attachmentIds.length === 0) attachmentAt = undefined;
+        else if (attachmentAdded) attachmentAt = now;
+
+        posts.set(message.id, {
+            channelId: message.channelId,
+            textKey,
+            textAt: textChanged ? now : tracked?.textAt ?? 0,
+            attachmentIds,
+            attachmentAt,
+        });
+
+        let attachCount = 0;
+        const attachmentChannels = new Set<string>();
+        const siblings: { channelId: string; messageId: string }[] = [];
+        for (const [messageId, post] of posts) {
+            const attachmentAge = post.attachmentAt === undefined ? Infinity : now - post.attachmentAt;
+            const recentFloodAttachment = attachmentAge < attachWindowMs;
+            const recentSpreadAttachment = attachmentAge <= channelWindowMs;
+            const recentText = post.textKey.length >= 12 && now - post.textAt < channelWindowMs;
+            if (recentFloodAttachment) attachCount++;
+            if (recentSpreadAttachment) attachmentChannels.add(post.channelId);
+            if (textChanged && recentText && post.textKey === textKey) {
+                siblings.push({ channelId: post.channelId, messageId });
+            }
+            if (!recentText && !recentFloodAttachment && !recentSpreadAttachment) posts.delete(messageId);
         }
-
-        // Record the text, folded, so the same payload counts as the same post even
-        // when the spammer shuffles obfuscations between channels.
-        const textKey = normalizeText(messageHaystack(message));
-        if (textKey.length >= 12) {
-            ua.textPosts.push({ channelId: message.channelId, messageId: message.id, key: textKey, at: now });
-        }
-
-        // Prune old entries
-        ua.attachmentTimes = ua.attachmentTimes.filter(t => now - t < attachWindowMs);
-        for (const [cId, ts] of ua.channelIds) {
-            if (now - ts > channelWindowMs) ua.channelIds.delete(cId);
-        }
-        ua.textPosts = ua.textPosts.filter(t => now - t.at < channelWindowMs);
-
-        const attachCount = ua.attachmentTimes.length;
-        const channelCount = ua.channelIds.size;
-
-        // How many distinct channels got this exact (folded) message in the window.
-        const duplicateChannels = textKey.length >= 12
-            ? new Set(ua.textPosts.filter(t => t.key === textKey).map(t => t.channelId)).size
-            : 0;
 
         let triggerType: string | null = null;
-        if (hasAttachment && attachCount >= settings.attachmentLimit) {
+        if (attachmentAdded && attachCount >= settings.attachmentLimit) {
             triggerType = 'attachment_flood';
-        } else if (channelCount >= settings.channelSpreadLimit) {
+        } else if (attachmentAdded && attachmentChannels.size >= settings.channelSpreadLimit) {
             triggerType = 'channel_spread';
-        } else if (duplicateChannels >= settings.channelSpreadLimit) {
+        } else if (new Set(siblings.map(post => post.channelId)).size >= settings.channelSpreadLimit) {
             // Same text in N channels — requiring the text to actually match keeps a
             // member who simply chats in several channels from tripping this.
             triggerType = 'duplicate_crosspost';
@@ -517,9 +519,7 @@ export class SpamGuardPlugin implements IPlugin {
 
         // Every copy of this payload seen in the window, so the ones already sitting in
         // other channels get deleted too — not just the message that tripped the wire.
-        const siblings = triggerType === 'duplicate_crosspost'
-            ? ua.textPosts.filter(t => t.key === textKey)
-            : [];
+        const copies = triggerType === 'duplicate_crosspost' ? siblings : [];
 
         // Reset tracker so we don't double-trigger
         guildActivity.delete(userId);
@@ -529,9 +529,9 @@ export class SpamGuardPlugin implements IPlugin {
             member,
             settings,
             triggerType,
-            Array.from(new Set([message.id, ...siblings.map(t => t.messageId)])),
+            Array.from(new Set([message.id, ...copies.map(post => post.messageId)])),
             undefined,
-            siblings.filter(t => t.messageId !== message.id),
+            copies.filter(post => post.messageId !== message.id),
         );
         return true;
     }
@@ -564,6 +564,7 @@ export class SpamGuardPlugin implements IPlugin {
 
                 for (const blocked of blockedHashes) {
                     if (hammingDistance(hash, blocked) <= HASH_MATCH_THRESHOLD) {
+                        this.activity.get(guildId)?.get(member.id)?.delete(message.id);
                         // Increment hit count in background
                         this.db.spamImageHash.updateMany({
                             where: { guildId, hash: blocked },
