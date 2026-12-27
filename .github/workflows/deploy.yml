@@ -2,8 +2,8 @@ name: Deploy to DigitalOcean
 
 on:
   push:
+    # Production deploys run through production.yml.
     branches:
-      - main
       - staging
 
 jobs:
