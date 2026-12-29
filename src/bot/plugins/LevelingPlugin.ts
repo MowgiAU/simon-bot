@@ -271,7 +271,7 @@ export class LevelingPlugin implements IPlugin {
         }
     }
 
-    async onGuildMemberAdd(member: any): Promise<void> {
+    async onGuildMemberAdd(member: GuildMember): Promise<void> {
         if (member.user.bot) return;
 
         // Role changes during the join window are ignored (see onGuildMemberUpdate),
@@ -288,6 +288,17 @@ export class LevelingPlugin implements IPlugin {
         try {
             const dbMember = await this.db.member.findUnique({
                 where: { guildId_userId: { guildId: member.guild.id, userId: member.id } },
+                select: {
+                    stickyRoles: true,
+                    earnedRoles: true,
+                    guild: {
+                        select: {
+                            welcomeGateSettings: {
+                                select: { enabled: true, verifiedRoleId: true, unverifiedRoleId: true },
+                            },
+                        },
+                    },
+                },
             });
             if (!dbMember) return;
 
@@ -304,18 +315,34 @@ export class LevelingPlugin implements IPlugin {
                 const rewardIds = new Set(rewards.map(r => r.roleId));
                 for (const roleId of dbMember.earnedRoles) if (rewardIds.has(roleId)) wanted.add(roleId);
             }
-            if (wanted.size === 0) return;
+            const gate = dbMember.guild.welcomeGateSettings;
+            const unverifiedRoleId = gate?.enabled && gate.unverifiedRoleId !== gate.verifiedRoleId
+                ? gate.unverifiedRoleId
+                : null;
+            const verifiedRoleId = gate?.verifiedRoleId;
+            if (unverifiedRoleId) {
+                wanted.delete(unverifiedRoleId);
+                // Only a snapshot of a verified member outside the gate can restore verification.
+                if (verifiedRoleId && (!dbMember.stickyRoles.includes(verifiedRoleId)
+                    || dbMember.stickyRoles.includes(unverifiedRoleId))) {
+                    wanted.delete(verifiedRoleId);
+                }
+            }
 
-            const toRestore = [...wanted]
-                .map(id => member.guild.roles.cache.get(id))
-                .filter((r: any) => r && this.canRestoreRole(member.guild, r));
+            const toRestore = [...wanted].filter(id => {
+                const role = member.guild.roles.cache.get(id);
+                return role && this.canRestoreRole(member.guild, role);
+            });
 
             if (toRestore.length === 0) return;
-            // One API call rather than one per role.
-            await member.roles.add(toRestore, 'Sticky roles: restored on rejoin').catch((e: any) => {
-                restoreFailed = true;
-                this.logger.warn(`Sticky role restore failed for ${member.user.username}: ${e?.message}`);
-            });
+            if (unverifiedRoleId && verifiedRoleId && toRestore.includes(verifiedRoleId)) {
+                // Restore Verified and clear the temporary join role in the same update.
+                const roles = new Set([...member.roles.cache.keys(), ...toRestore]);
+                roles.delete(unverifiedRoleId);
+                await member.roles.set([...roles], 'Sticky roles: restored on rejoin');
+            } else {
+                await member.roles.add(toRestore, 'Sticky roles: restored on rejoin');
+            }
 
             const skipped = wanted.size - toRestore.length;
             this.logger.info(
@@ -323,6 +350,7 @@ export class LevelingPlugin implements IPlugin {
                 (skipped > 0 ? ` (${skipped} skipped: deleted, managed, above the bot, or permission-bearing)` : ''),
             );
         } catch (e) {
+            restoreFailed = true;
             this.logger.error('Sticky role restore error', e);
         }
     }

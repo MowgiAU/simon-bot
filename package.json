@@ -17,7 +17,8 @@
     "type-check": "tsc --noEmit",
     "db:backup": "tsx src/services/DatabaseBackup.ts",
     "convert:check": "tsx scripts/convert-check.ts",
-    "spamguard:test": "tsx scripts/spamguard-selftest.ts"
+    "spamguard:test": "tsx scripts/spamguard-selftest.ts",
+    "welcome-gate:test": "tsx --test scripts/welcome-gate-selftest.ts"
   },
   "keywords": [
     "discord",

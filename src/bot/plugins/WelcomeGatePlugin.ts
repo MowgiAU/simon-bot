@@ -109,8 +109,8 @@ export class WelcomeGatePlugin implements IPlugin {
 
             if (!settings) return;
 
-            // Assign unverified role only when the gate is enabled
-            if (settings.enabled && settings.unverifiedRoleId) {
+            const alreadyVerified = settings.verifiedRoleId && member.roles.cache.has(settings.verifiedRoleId);
+            if (settings.enabled && settings.unverifiedRoleId && !alreadyVerified) {
                 const role = member.guild.roles.cache.get(settings.unverifiedRoleId);
                 if (role) {
                     await member.roles.add(role);
@@ -216,8 +216,10 @@ export class WelcomeGatePlugin implements IPlugin {
             return interaction.reply({ content: 'Verification is currently disabled.', flags: MessageFlags.Ephemeral });
         }
 
-        // Check if user already has verified role
-        if (settings.verifiedRoleId && (interaction.member as GuildMember).roles.cache.has(settings.verifiedRoleId)) {
+        const roles = (interaction.member as GuildMember).roles.cache;
+        const hasVerifiedRole = settings.verifiedRoleId && roles.has(settings.verifiedRoleId);
+        const hasUnverifiedRole = settings.unverifiedRoleId && roles.has(settings.unverifiedRoleId);
+        if (hasVerifiedRole && !hasUnverifiedRole) {
             return interaction.reply({ content: 'You are already verified!', flags: MessageFlags.Ephemeral });
         }
 
